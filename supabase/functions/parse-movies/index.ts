@@ -196,28 +196,94 @@ function calculateQualityScore(quality: string): number {
   return 50;
 }
 
+function isTmdbErrorPayload(d: Record<string, unknown> | null): boolean {
+  if (!d) return true;
+  if (typeof d.status_code === 'number' && d.status_code >= 3) return true;
+  if (d.success === false) return true;
+  return false;
+}
+
+/** Одна выборка /movie/{id} или /tv/{id} вместо search + details — меньше таймаутов Edge Function */
 async function enrichWithTMDB(movieData: MovieData): Promise<MovieData> {
   try {
-    let tmdbResult = null;
-    
+    if (movieData.tmdb_id) {
+      if (movieData.type === 'movie') {
+        const details = await getTMDBMovieDetails(movieData.tmdb_id);
+        if (details && !isTmdbErrorPayload(details) && typeof details.id === 'number') {
+          const posterPath = details.poster_path as string | undefined;
+          const backdropPath = details.backdrop_path as string | undefined;
+          return {
+            ...movieData,
+            tmdb_id: movieData.tmdb_id,
+            poster_tmdb_url: movieData.poster_tmdb_url
+              ?? (posterPath ? `${TMDB_IMAGE_BASE_URL}${posterPath}` : undefined),
+            backdrop_url: movieData.backdrop_url
+              ?? (backdropPath ? `${TMDB_IMAGE_BASE_URL}${backdropPath}` : undefined),
+            description: (details.overview as string | undefined) || movieData.description,
+            imdb_rating: (details.vote_average as number | undefined) ?? movieData.imdb_rating,
+            genres: (details.genres as Record<string, unknown>[] | undefined)
+              ?.map((g) => g.name as string) ?? movieData.genres ?? [],
+            runtime: details.runtime as number | undefined,
+            status: details.status as string | undefined,
+            original_language: details.original_language as string | undefined,
+            popularity: (details.popularity as number | undefined) ?? movieData.popularity,
+            vote_count: (details.vote_count as number | undefined) ?? movieData.vote_count,
+            source_quality_score: calculateQualityScore(movieData.quality || ''),
+          };
+        }
+      } else {
+        const details = await getTMDBTVDetails(movieData.tmdb_id);
+        if (details && !isTmdbErrorPayload(details) && typeof details.id === 'number') {
+          const posterPath = details.poster_path as string | undefined;
+          const backdropPath = details.backdrop_path as string | undefined;
+          const runTimes = details.episode_run_time as number[] | undefined;
+          return {
+            ...movieData,
+            tmdb_id: movieData.tmdb_id,
+            poster_tmdb_url: movieData.poster_tmdb_url
+              ?? (posterPath ? `${TMDB_IMAGE_BASE_URL}${posterPath}` : undefined),
+            backdrop_url: movieData.backdrop_url
+              ?? (backdropPath ? `${TMDB_IMAGE_BASE_URL}${backdropPath}` : undefined),
+            description: (details.overview as string | undefined) || movieData.description,
+            imdb_rating: (details.vote_average as number | undefined) ?? movieData.imdb_rating,
+            genres: (details.genres as Record<string, unknown>[] | undefined)
+              ?.map((g) => g.name as string) ?? movieData.genres ?? [],
+            runtime: runTimes?.[0] ?? movieData.runtime,
+            status: details.status as string | undefined,
+            original_language: details.original_language as string | undefined,
+            popularity: (details.popularity as number | undefined) ?? movieData.popularity,
+            vote_count: (details.vote_count as number | undefined) ?? movieData.vote_count,
+            source_quality_score: calculateQualityScore(movieData.quality || ''),
+          };
+        }
+      }
+    }
+
+    let tmdbResult: Record<string, unknown> | null = null;
+
     if (movieData.type === 'movie') {
       tmdbResult = await searchTMDBMovie(movieData.title, movieData.year);
       if (tmdbResult) {
-        const details = await getTMDBMovieDetails(tmdbResult.id);
-        if (details) {
+        const details = await getTMDBMovieDetails(tmdbResult.id as number);
+        if (details && !isTmdbErrorPayload(details)) {
           return {
             ...movieData,
-            tmdb_id: tmdbResult.id,
-            poster_tmdb_url: tmdbResult.poster_path ? `${TMDB_IMAGE_BASE_URL}${tmdbResult.poster_path}` : undefined,
-            backdrop_url: tmdbResult.backdrop_path ? `${TMDB_IMAGE_BASE_URL}${tmdbResult.backdrop_path}` : undefined,
-            description: tmdbResult.overview || movieData.description,
-            imdb_rating: tmdbResult.vote_average || movieData.imdb_rating,
-            genres: details.genres?.map((g: Record<string, unknown>) => g.name as string) || [],
-            runtime: details.runtime,
-            status: details.status,
-            original_language: details.original_language,
-            popularity: tmdbResult.popularity,
-            vote_count: tmdbResult.vote_count,
+            tmdb_id: tmdbResult.id as number,
+            poster_tmdb_url: tmdbResult.poster_path
+              ? `${TMDB_IMAGE_BASE_URL}${tmdbResult.poster_path}`
+              : undefined,
+            backdrop_url: tmdbResult.backdrop_path
+              ? `${TMDB_IMAGE_BASE_URL}${tmdbResult.backdrop_path}`
+              : undefined,
+            description: (tmdbResult.overview as string | undefined) || movieData.description,
+            imdb_rating: (tmdbResult.vote_average as number | undefined) || movieData.imdb_rating,
+            genres: (details.genres as Record<string, unknown>[] | undefined)
+              ?.map((g) => g.name as string) || [],
+            runtime: details.runtime as number | undefined,
+            status: details.status as string | undefined,
+            original_language: details.original_language as string | undefined,
+            popularity: tmdbResult.popularity as number | undefined,
+            vote_count: tmdbResult.vote_count as number | undefined,
             source_quality_score: calculateQualityScore(movieData.quality || ''),
           };
         }
@@ -225,27 +291,33 @@ async function enrichWithTMDB(movieData: MovieData): Promise<MovieData> {
     } else if (movieData.type === 'series') {
       tmdbResult = await searchTMDBTV(movieData.title, movieData.year);
       if (tmdbResult) {
-        const details = await getTMDBTVDetails(tmdbResult.id);
-        if (details) {
+        const details = await getTMDBTVDetails(tmdbResult.id as number);
+        if (details && !isTmdbErrorPayload(details)) {
+          const runTimes = details.episode_run_time as number[] | undefined;
           return {
             ...movieData,
-            tmdb_id: tmdbResult.id,
-            poster_tmdb_url: tmdbResult.poster_path ? `${TMDB_IMAGE_BASE_URL}${tmdbResult.poster_path}` : undefined,
-            backdrop_url: tmdbResult.backdrop_path ? `${TMDB_IMAGE_BASE_URL}${tmdbResult.backdrop_path}` : undefined,
-            description: tmdbResult.overview || movieData.description,
-            imdb_rating: tmdbResult.vote_average || movieData.imdb_rating,
-            genres: details.genres?.map((g: Record<string, unknown>) => g.name as string) || [],
-            runtime: details.episode_run_time?.[0],
-            status: details.status,
-            original_language: details.original_language,
-            popularity: tmdbResult.popularity,
-            vote_count: tmdbResult.vote_count,
+            tmdb_id: tmdbResult.id as number,
+            poster_tmdb_url: tmdbResult.poster_path
+              ? `${TMDB_IMAGE_BASE_URL}${tmdbResult.poster_path}`
+              : undefined,
+            backdrop_url: tmdbResult.backdrop_path
+              ? `${TMDB_IMAGE_BASE_URL}${tmdbResult.backdrop_path}`
+              : undefined,
+            description: (tmdbResult.overview as string | undefined) || movieData.description,
+            imdb_rating: (tmdbResult.vote_average as number | undefined) || movieData.imdb_rating,
+            genres: (details.genres as Record<string, unknown>[] | undefined)
+              ?.map((g) => g.name as string) || [],
+            runtime: runTimes?.[0],
+            status: details.status as string | undefined,
+            original_language: details.original_language as string | undefined,
+            popularity: tmdbResult.popularity as number | undefined,
+            vote_count: tmdbResult.vote_count as number | undefined,
             source_quality_score: calculateQualityScore(movieData.quality || ''),
           };
         }
       }
     }
-    
+
     return {
       ...movieData,
       source_quality_score: calculateQualityScore(movieData.quality || ''),
@@ -283,9 +355,9 @@ async function parseMovieSites(): Promise<{ movies: MovieData[], episodes: { mov
     for (const movie of movies) {
       const enriched = await enrichWithTMDB(movie);
       enrichedMovies.push(enriched);
-      
-      // Small delay to avoid rate limiting
-      await new Promise(resolve => setTimeout(resolve, 100));
+      // У записей с tmdb_id уже один запрос к TMDB — короткая пауза; иначе search+details — дольше
+      const ms = movie.tmdb_id ? 35 : 90;
+      await new Promise((resolve) => setTimeout(resolve, ms));
     }
 
     console.log(`Total processed: ${enrichedMovies.length} movies/series with TMDB data`);

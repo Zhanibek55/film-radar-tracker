@@ -41,7 +41,8 @@ interface Movie {
 export const MoviesGrid = () => {
   const { toast } = useToast();
   const [activeTab, setActiveTab] = useState("fresh");
-  const [isInitializing, setIsInitializing] = useState(false);
+  /** Фоновый вызов parse-movies (не блокирует список из БД) */
+  const [isBackgroundParsing, setIsBackgroundParsing] = useState(false);
 
   const { data: movies, isLoading, refetch, isFetching } = useQuery({
     queryKey: ['movies'],
@@ -77,85 +78,84 @@ export const MoviesGrid = () => {
     },
   });
 
-  // Force trigger torrent parsing on component mount
+  // Фоновое обновление каталога: не блокируем UI и не показываем «критичный» тост при сбое на входе
   useEffect(() => {
-    const forceTorrentParsing = async () => {
-      setIsInitializing(true);
-      console.log('Forcing torrent parsing...');
-      
+    let cancelled = false;
+
+    const runBackgroundParse = async () => {
+      setIsBackgroundParsing(true);
+      console.log("Background torrent parsing…");
+
       try {
-        const { data, error } = await supabase.functions.invoke('parse-movies', {
-          body: { 
-            source: 'torrents',
+        const { data, error } = await supabase.functions.invoke("parse-movies", {
+          body: {
+            source: "torrents",
             force: true,
-            timestamp: Date.now()
-          }
+            timestamp: Date.now(),
+          },
         });
-        
+
+        if (cancelled) return;
+
         if (error) {
-          console.error('Torrent parsing error:', error);
-          toast({
-            title: "Ошибка парсинга",
-            description: "Не удалось загрузить данные с торрент-сайтов",
-            variant: "destructive",
-          });
-        } else {
-          console.log('Torrent parsing completed:', data);
-          toast({
-            title: "Парсинг завершен",
-            description: "Загружены свежие данные с торрент-сайтов",
-          });
-          // Force refetch after parsing
-          setTimeout(() => {
-            refetch();
-          }, 2000);
+          console.warn("parse-movies (background):", error.message ?? error);
+          // На мобильных часто таймаут Edge Function — список из БД всё равно доступен
+          return;
         }
-      } catch (error) {
-        console.error('Failed to trigger torrent parsing:', error);
-        toast({
-          title: "Ошибка",
-          description: "Не удалось запустить парсинг торрентов",
-          variant: "destructive",
-        });
+
+        console.log("Torrent parsing completed:", data);
+        setTimeout(() => {
+          if (!cancelled) void refetch();
+        }, 1500);
+      } catch (e) {
+        if (!cancelled) console.warn("parse-movies invoke failed:", e);
       } finally {
-        setIsInitializing(false);
+        if (!cancelled) setIsBackgroundParsing(false);
       }
     };
 
-    forceTorrentParsing();
-  }, [refetch, toast]);
+    void runBackgroundParse();
+    return () => {
+      cancelled = true;
+    };
+  }, [refetch]);
 
   const handleRefresh = async () => {
     try {
-      // Trigger fresh parsing
-      console.log('Triggering fresh torrent parsing...');
-      const { data: parseData, error: parseError } = await supabase.functions.invoke('parse-movies', {
-        body: { source: 'torrents', force: true }
-      });
-      
+      console.log("Triggering fresh torrent parsing…");
+      const { data: parseData, error: parseError } = await supabase.functions.invoke(
+        "parse-movies",
+        { body: { source: "torrents", force: true } }
+      );
+
       if (parseError) {
-        console.error('Parse error:', parseError);
+        console.error("Parse error:", parseError);
+        toast({
+          title: "Ошибка парсинга",
+          description:
+            parseError.message ||
+            "Не удалось загрузить данные с торрент-сайтов. Проверьте сеть или повторите позже.",
+          variant: "destructive",
+        });
       } else {
-        console.log('Parse completed:', parseData);
-        // Wait a moment then refresh
+        console.log("Parse completed:", parseData);
         setTimeout(async () => {
           await refetch();
           toast({
             title: "Обновлено",
-            description: "Список фильмов обновлен через торрент-парсинг",
+            description: "Список фильмов обновлён через торрент-парсинг",
           });
         }, 2000);
         return;
       }
-      
-      // Fallback to regular refresh
+
       await refetch();
       toast({
-        title: "Обновлено", 
-        description: "Список фильмов и сериалов обновлен",
+        title: "Обновлено",
+        description: "Список фильмов и сериалов обновлён из базы",
       });
     } catch (error) {
-      console.error('Refresh error:', error);
+      console.error("Refresh error:", error);
       toast({
         title: "Ошибка",
         description: "Не удалось обновить список",
@@ -196,18 +196,13 @@ export const MoviesGrid = () => {
     }
   }) || [];
 
-  if (isLoading || isInitializing) {
+  if (isLoading) {
     return (
       <div className="space-y-6">
         <div className="flex items-center justify-between">
           <Skeleton className="h-8 w-48" />
           <div className="flex items-center gap-2">
             <Skeleton className="h-10 w-32" />
-            {isInitializing && (
-              <div className="text-sm text-muted-foreground animate-pulse">
-                Загрузка торрентов...
-              </div>
-            )}
           </div>
         </div>
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-3">
@@ -236,14 +231,21 @@ export const MoviesGrid = () => {
           </p>
         </div>
         
-        <Button 
-          onClick={handleRefresh}
-          disabled={isFetching}
-          variant="outline"
-        >
-          <RefreshCw className={`w-4 h-4 mr-2 ${isFetching ? 'animate-spin' : ''}`} />
-          Обновить
-        </Button>
+        <div className="flex flex-wrap items-center gap-2 justify-end w-full sm:w-auto">
+          <Button 
+            onClick={handleRefresh}
+            disabled={isFetching}
+            variant="outline"
+          >
+            <RefreshCw className={`w-4 h-4 mr-2 ${isFetching ? 'animate-spin' : ''}`} />
+            Обновить
+          </Button>
+          {isBackgroundParsing && (
+            <span className="text-xs text-muted-foreground animate-pulse max-w-[160px] text-right">
+              Обновление каталога…
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Tabs */}
