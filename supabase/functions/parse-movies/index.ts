@@ -21,6 +21,7 @@ interface MovieData {
   poster_tmdb_url?: string;
   backdrop_url?: string;
   torrent_release_date?: string;
+  last_episode_date?: string;
   source_quality_score?: number;
   genres?: string[];
   runtime?: number;
@@ -28,6 +29,42 @@ interface MovieData {
   original_language?: string;
   popularity?: number;
   vote_count?: number;
+}
+
+/** Безопасный JSON: не падает на HTML-страницах (Cloudflare и т.п.) */
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<T | null> {
+  try {
+    const response = await fetch(url, {
+      ...init,
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'FilmRadar-parse-movies/1.0',
+        ...init?.headers,
+      },
+    })
+    const text = await response.text()
+    const trimmed = text.trimStart()
+    if (!response.ok) {
+      console.error(`fetchJson: HTTP ${response.status} for ${url}`)
+      return null
+    }
+    if (trimmed.startsWith('<') || trimmed.startsWith('<!')) {
+      console.error(`fetchJson: HTML response instead of JSON for ${url}`)
+      return null
+    }
+    return JSON.parse(text) as T
+  } catch (e) {
+    console.error(`fetchJson failed for ${url}:`, e)
+    return null
+  }
+}
+
+async function fetchJsonFirst<T>(urls: string[]): Promise<T | null> {
+  for (const url of urls) {
+    const data = await fetchJson<T>(url)
+    if (data !== null) return data
+  }
+  return null
 }
 
 interface EpisodeData {
@@ -315,10 +352,15 @@ async function parseTMDBLatestContent(movies: MovieData[]) {
 async function parseYTSMovies(movies: MovieData[]) {
   try {
     console.log('Parsing YTS movies...');
-    const response = await fetch('https://yts.mx/api/v2/list_movies.json?limit=30&sort_by=date_added&minimum_rating=6');
-    const data = await response.json();
-    
-    if (data.status === 'ok' && data.data.movies) {
+    const q = 'list_movies.json?limit=30&sort_by=date_added&minimum_rating=6'
+    const data = await fetchJsonFirst<{ status?: string; data?: { movies?: unknown[] } }>([
+      `https://yts.mx/api/v2/${q}`,
+      `https://yts.lt/api/v2/${q}`,
+      `https://yts.to/api/v2/${q}`,
+    ])
+    if (!data) return
+
+    if (data.status === 'ok' && data.data?.movies) {
       for (const movie of data.data.movies) {
         const bestQuality = getBestTorrentQuality(movie.torrents || []);
         const qualityScore = calculateQualityScore(bestQuality);
@@ -349,18 +391,22 @@ async function parseYTSMovies(movies: MovieData[]) {
 async function parseEZTVSeries(movies: MovieData[], episodes: { movie_title: string, episodes: EpisodeData[] }[]) {
   try {
     console.log('Parsing EZTV series...');
-    const response = await fetch('https://eztv.re/api/get-torrents?limit=100');
-    const data = await response.json();
-    
+    const data = await fetchJsonFirst<{ torrents?: Array<Record<string, unknown>> }>([
+      'https://eztv.re/api/get-torrents?limit=100',
+      'https://eztv.wf/api/get-torrents?limit=100',
+      'https://eztv.ag/api/get-torrents?limit=100',
+    ])
+    if (!data) return
+
     if (data.torrents) {
       const seriesMap = new Map();
       
       for (const torrent of data.torrents) {
-        const parsed = parseSeriesTitle(torrent.title);
+        const parsed = parseSeriesTitle(String(torrent.title ?? ''));
         if (!parsed) continue;
         
         const russianTitle = translateToRussian(parsed.title);
-        const quality = extractQualityFromTitle(torrent.title);
+        const quality = extractQualityFromTitle(String(torrent.title ?? ''));
         
         if (!seriesMap.has(russianTitle)) {
           seriesMap.set(russianTitle, {
@@ -374,14 +420,12 @@ async function parseEZTVSeries(movies: MovieData[], episodes: { movie_title: str
           });
         }
         
-        if (parsed.season && parsed.episode) {
-          seriesMap.get(russianTitle).episodes.push({
-            season_number: parsed.season,
-            episode_number: parsed.episode,
-            title: `S${parsed.season}E${parsed.episode}`,
-            air_date: torrent.date_released_unix ? new Date(torrent.date_released_unix * 1000).toISOString().split('T')[0] : undefined
-          });
-        }
+        seriesMap.get(russianTitle).episodes.push({
+          season_number: parsed.season,
+          episode_number: parsed.episode,
+          title: `S${parsed.season}E${parsed.episode}`,
+          air_date: torrent.date_released_unix ? new Date(Number(torrent.date_released_unix) * 1000).toISOString().split('T')[0] : undefined
+        });
       }
       
       for (const series of seriesMap.values()) {
@@ -492,11 +536,11 @@ async function parseFromTVMaze(movies: MovieData[], episodes: { movie_title: str
         const episodesData = await episodesResponse.json();
         
         if (episodesData.length > 0) {
-          const seriesEpisodes = episodesData.slice(0, 20).map((ep: any) => ({
-            season_number: ep.season || 1,
-            episode_number: ep.number || 1,
-            title: ep.name || undefined,
-            air_date: ep.airdate || undefined
+          const seriesEpisodes = episodesData.slice(0, 20).map((ep: Record<string, unknown>) => ({
+            season_number: typeof ep.season === 'number' ? ep.season : 1,
+            episode_number: typeof ep.number === 'number' ? ep.number : 1,
+            title: typeof ep.name === 'string' ? ep.name : undefined,
+            air_date: typeof ep.airdate === 'string' ? ep.airdate : undefined
           }));
 
           episodes.push({
@@ -706,28 +750,53 @@ function translateToRussian(englishTitle: string): string {
   return englishTitle; // Return original if no translation found
 }
 
-// Parse series title for season/episode info
-function parseSeriesTitle(title: string): { title: string, season?: number, episode?: number } | null {
-  // Patterns: S01E01, S1E1, 1x01, etc.
-  const patterns = [
-    /^(.+?)\s+S(\d{1,2})E(\d{1,2})/i,
-    /^(.+?)\s+(\d{1,2})x(\d{2})/i,
-    /^(.+?)\s+Season\s+(\d{1,2})\s+Episode\s+(\d{1,2})/i,
-    /^(.+?)\s+S(\d{1,2})\s+E(\d{1,2})/i
-  ];
-  
-  for (const pattern of patterns) {
-    const match = title.match(pattern);
-    if (match) {
-      return {
-        title: match[1].trim(),
-        season: parseInt(match[2]),
-        episode: parseInt(match[3])
-      };
+function normalizeShowNameFromTorrentPrefix(before: string): string {
+  return before
+    .replace(/[._]+/g, ' ')
+    .replace(/[+\s]+/g, ' ')
+    .replace(/[-\s]+$/g, '')
+    .trim()
+}
+
+// Parse series title for season/episode (торренты: Show.Name.S01E02..., а не только пробел перед S01E01)
+function parseSeriesTitle(title: string): { title: string; season: number; episode: number } | null {
+  const raw = title.trim()
+  if (!raw) return null
+
+  const sxe = raw.match(/\bS(\d{1,2})\s*E(\d{1,2})\b/i)
+  if (sxe && sxe.index !== undefined) {
+    const showTitle = normalizeShowNameFromTorrentPrefix(raw.slice(0, sxe.index))
+    if (!showTitle) return null
+    return {
+      title: showTitle,
+      season: parseInt(sxe[1], 10),
+      episode: parseInt(sxe[2], 10),
     }
   }
-  
-  return { title: title.trim() }; // Return just title if no season/episode found
+
+  const nxn = raw.match(/\b(\d{1,2})x(\d{1,2})\b/i)
+  if (nxn && nxn.index !== undefined) {
+    const showTitle = normalizeShowNameFromTorrentPrefix(raw.slice(0, nxn.index))
+    if (!showTitle) return null
+    return {
+      title: showTitle,
+      season: parseInt(nxn[1], 10),
+      episode: parseInt(nxn[2], 10),
+    }
+  }
+
+  const se = raw.match(/\bSeason\s+(\d{1,2})\s+Episode\s+(\d{1,2})\b/i)
+  if (se && se.index !== undefined) {
+    const showTitle = normalizeShowNameFromTorrentPrefix(raw.slice(0, se.index))
+    if (!showTitle) return null
+    return {
+      title: showTitle,
+      season: parseInt(se[1], 10),
+      episode: parseInt(se[2], 10),
+    }
+  }
+
+  return null
 }
 
 // Extract quality from torrent title
@@ -759,19 +828,20 @@ function extractQualityFromTitle(title: string): string {
 }
 
 // Get best quality from YTS torrents array
-function getBestTorrentQuality(torrents: any[]): string {
+function getBestTorrentQuality(torrents: Array<Record<string, unknown>>): string {
   if (!torrents || torrents.length === 0) return 'Unknown';
   
   const qualityPriority = ['2160p', '1080p', '720p', '480p'];
   
   for (const quality of qualityPriority) {
-    const torrent = torrents.find(t => t.quality === quality);
+    const torrent = torrents.find(t => t['quality'] === quality);
     if (torrent) {
       return `${quality}.BluRay`;
     }
   }
   
-  return torrents[0]?.quality || 'Unknown';
+  const first = torrents[0]?.['quality'];
+  return typeof first === 'string' ? first : 'Unknown';
 }
 
 Deno.serve(async (req) => {
@@ -906,7 +976,7 @@ Deno.serve(async (req) => {
     
     return new Response(JSON.stringify({
       success: false,
-      error: error.message,
+      error: error instanceof Error ? error.message : String(error),
       timestamp: new Date().toISOString()
     }), {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
